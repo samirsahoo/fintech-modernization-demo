@@ -1,0 +1,40 @@
+package com.samirsahoo.fintech.notification;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
+
+@RestController
+public class NotificationController {
+
+    private static final Logger log = LoggerFactory.getLogger(NotificationController.class);
+
+    private final NotificationRepository notificationRepository;
+
+    public NotificationController(NotificationRepository notificationRepository) {
+        this.notificationRepository = notificationRepository;
+    }
+
+    /** What the outbox relay calls. This service has no idea an outbox exists upstream. */
+    @PostMapping("/events/ledger")
+    public ResponseEntity<Void> receiveLedgerEvent(
+            @RequestHeader(value = "X-Correlation-Id", required = false) String correlationId,
+            @RequestBody PaymentSettledEventDto event) {
+        notificationRepository.save(new NotificationRecord(event));
+        log.info("[{}] Notification recorded for reservation {} (account {}, {} {})",
+                correlationId, event.reservationId(), event.accountId(), event.amountCents(), event.currency());
+        return ResponseEntity.accepted().build();
+    }
+
+    @GetMapping("/notifications")
+    public List<NotificationRecord> listNotifications() {
+        return notificationRepository.findAll();
+    }
+}

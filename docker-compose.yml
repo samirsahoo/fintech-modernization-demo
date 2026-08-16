@@ -1,0 +1,32 @@
+services:
+  legacy-settlement-service:
+    build: ./legacy-settlement-service
+    ports:
+      - "8081:8081"
+
+  payment-service:
+    build: ./payment-service
+    ports:
+      - "8082:8082"
+    environment:
+      LEGACY_SERVICE_URL: http://legacy-settlement-service:8081
+      NOTIFICATION_SERVICE_URL: http://notification-service:8083
+    depends_on:
+      - legacy-settlement-service
+      - notification-service
+
+  notification-service:
+    build: ./notification-service
+    ports:
+      - "8083:8083"
+
+  strangler-gateway:
+    build: ./strangler-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      LEGACY_SERVICE_URL: http://legacy-settlement-service:8081
+      PAYMENT_SERVICE_URL: http://payment-service:8082
+    depends_on:
+      - legacy-settlement-service
+      - payment-service
