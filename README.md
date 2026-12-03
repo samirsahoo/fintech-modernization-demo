@@ -48,6 +48,8 @@ catch-all — the catch-all itself never changes, its traffic share just shrinks
 | Anti-Corruption Layer | `payment-service/.../legacy/` (`LegacyAccountAdapter`, `LegacyAccountClient`) |
 | Circuit Breaker | `LegacyAccountClient.fetchAccount()` — `@CircuitBreaker`, config in `payment-service/application.yml` |
 | Idempotency | `payment-service/.../domain/Reservation.java` (unique key) + `PaymentSagaOrchestrator.initiate()` |
+| Available-funds check | `PaymentSagaOrchestrator.initiate()` + `ReservationRepository.sumHeldAmountCents()` |
+| Idempotent consumer | `notification-service/.../NotificationController.java` (deduplicates on `reservationId`) |
 | Saga (orchestration) | `payment-service/.../saga/PaymentSagaOrchestrator.java` + `PaymentSagaSteps.java` |
 | Outbox Pattern | `PaymentSagaSteps.settle()` (ledger + outbox row, one transaction) + `outbox/OutboxRelay.java` |
 | Event Sourcing / CQRS | `payment-service/.../ledger/` — `LedgerEvent` (write side), `LedgerProjectionService.replayBalance()` (read side) |
@@ -132,6 +134,16 @@ curl -i -X POST http://localhost:8080/payments \
 # {"status":"DUPLICATE", ...} - no second reservation, no second posting
 ```
 
+Reusing a key for a *different* payment is a client bug, and is rejected:
+
+```bash
+curl -i -X POST http://localhost:8080/payments \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: demo-key-1" \
+  -d '{"accountId":"ACC-1001","amountCents":6000,"currency":"USD"}'
+# 422 IDEMPOTENCY_KEY_REUSED
+```
+
 **4. Insufficient funds:**
 
 ```bash
@@ -141,6 +153,12 @@ curl -i -X POST http://localhost:8080/payments \
   -d '{"accountId":"ACC-1002","amountCents":999999999,"currency":"USD"}'
 # 422 INSUFFICIENT_FUNDS
 ```
+
+Available funds are the legacy balance minus what payment-service already
+holds (reserved or settled), because legacy never learns about these payments.
+On a fresh start, `ACC-1002` has 120000 cents: pay `100000`, then `50000` with
+a new key, and the second returns `422`. The check-and-reserve step is guarded
+by an in-memory per-account lock, which is enough for one instance only.
 
 **5. Saga compensation** (amount `99999` is a sentinel that fails the settle
 step on purpose, so you can see the compensating action instead of just
@@ -173,7 +191,9 @@ curl http://localhost:8082/actuator/circuitbreakers
 
 `PaymentSagaOrchestratorTest` covers the idempotency, insufficient-funds, and
 compensation branches in isolation; `PaymentControllerIntegrationTest`
-exercises the idempotency behavior through the real HTTP layer.
+exercises idempotency, key reuse, and overspending (including concurrent
+requests) through the real HTTP layer; `NotificationControllerTest` covers
+redelivery.
 
 ## License
 

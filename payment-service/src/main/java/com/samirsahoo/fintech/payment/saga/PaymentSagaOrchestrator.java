@@ -9,6 +9,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.util.Optional;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Stream;
 
 /**
  * Coordinates the payment saga: reserve funds against the (legacy) account,
@@ -20,6 +23,8 @@ import java.util.Optional;
 public class PaymentSagaOrchestrator {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentSagaOrchestrator.class);
+
+    private final Lock[] accountLocks = Stream.generate(ReentrantLock::new).limit(64).toArray(Lock[]::new);
 
     private final ReservationRepository reservationRepository;
     private final PaymentSagaSteps sagaSteps;
@@ -36,22 +41,38 @@ public class PaymentSagaOrchestrator {
     public PaymentResult initiate(String idempotencyKey, String accountId, long amountCents, String currency) {
         Optional<Reservation> existing = reservationRepository.findByIdempotencyKey(idempotencyKey);
         if (existing.isPresent()) {
-            Reservation reservation = existing.get();
-            log.info("Idempotency key {} already processed as reservation {} ({})",
-                    idempotencyKey, reservation.getId(), reservation.getStatus());
-            return new PaymentResult(PaymentStatus.DUPLICATE, reservation.getId(), reservation.getAccountId(),
-                    reservation.getAmountCents(), reservation.getCurrency(),
-                    "Request already processed - returning the original result");
+            return duplicateOf(existing.get(), accountId, amountCents, currency);
         }
 
         // Step 1: validate against the legacy account (through the anti-corruption layer,
         // behind a circuit breaker) before committing to a reservation at all.
         AccountSnapshot account = legacyAccountClient.fetchAccount(accountId);
-        if (!account.active() || account.balanceCents() < amountCents) {
+        if (!account.active()) {
             throw new InsufficientFundsException(accountId);
         }
 
-        Reservation reservation = sagaSteps.reserve(idempotencyKey, accountId, amountCents, currency);
+        // Checking available funds and reserving them must not interleave with another
+        // payment on the same account. reserve() commits before the lock is released.
+        // The lock is in-memory, so it only protects a single instance; multiple
+        // instances would need a database lock or a versioned account row.
+        Reservation reservation;
+        Lock lock = accountLocks[Math.floorMod(accountId.hashCode(), accountLocks.length)];
+        lock.lock();
+        try {
+            // A concurrent retry may have reserved under this key since the first lookup.
+            existing = reservationRepository.findByIdempotencyKey(idempotencyKey);
+            if (existing.isPresent()) {
+                return duplicateOf(existing.get(), accountId, amountCents, currency);
+            }
+            // Legacy never learns about payments made here, so subtract what we hold.
+            long available = account.balanceCents() - reservationRepository.sumHeldAmountCents(accountId);
+            if (available < amountCents) {
+                throw new InsufficientFundsException(accountId);
+            }
+            reservation = sagaSteps.reserve(idempotencyKey, accountId, amountCents, currency);
+        } finally {
+            lock.unlock();
+        }
 
         try {
             sagaSteps.settle(reservation);
@@ -64,5 +85,19 @@ public class PaymentSagaOrchestrator {
             return new PaymentResult(PaymentStatus.FAILED, reservation.getId(), accountId,
                     amountCents, currency, "Settlement failed; reservation released");
         }
+    }
+
+    /** A retry must describe the same payment; anything else is a client bug, not a duplicate. */
+    private PaymentResult duplicateOf(Reservation original, String accountId, long amountCents, String currency) {
+        if (!original.getAccountId().equals(accountId)
+                || original.getAmountCents() != amountCents
+                || !original.getCurrency().equals(currency)) {
+            throw new IdempotencyKeyReusedException(original.getIdempotencyKey());
+        }
+        log.info("Idempotency key {} already processed as reservation {} ({})",
+                original.getIdempotencyKey(), original.getId(), original.getStatus());
+        return new PaymentResult(PaymentStatus.DUPLICATE, original.getId(), original.getAccountId(),
+                original.getAmountCents(), original.getCurrency(),
+                "Request already processed - returning the original result");
     }
 }

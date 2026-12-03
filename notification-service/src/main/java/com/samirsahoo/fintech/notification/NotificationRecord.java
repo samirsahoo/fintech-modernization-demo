@@ -1,5 +1,6 @@
 package com.samirsahoo.fintech.notification;
 
+import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
@@ -18,6 +19,7 @@ public class NotificationRecord {
     @GeneratedValue(strategy = GenerationType.UUID)
     private String id;
 
+    @Column(unique = true)
     private String reservationId;
     private String accountId;
     private long amountCents;
